@@ -1,6 +1,6 @@
 'use strict';
 /* Mes séries : données dans IndexedDB, catalogue TVmaze.
-   Une série = {id, tvdb, mz, name, img, status, upd, eps:[[saison,numéro,diffusion ms|0,titre]], seen:['s-n'], last, dropped, missing} */
+   Une série = {id, tvdb, mz, name, img, status, upd, eps:[[saison,numéro,diffusion ms|0,titre]], seen:['s-n'], last, dropped, missing, stale, alt:[autres numéros TheTVDB]} */
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const DAY = 864e5, YEAR = 365 * DAY;
@@ -8,38 +8,60 @@ const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
 const plural = (n, w) => n + ' ' + w + (n > 1 ? 's' : '');
 
 /* ---------- Stockage ---------- */
-let db, shows = new Map(), meta = {};
+let db = null, fatal = false, failed = false, shows = new Map(), meta = {};
 const openDB = () => new Promise((ok, ko) => {
   const r = indexedDB.open('mes-series', 1);
   r.onupgradeneeded = () => { r.result.createObjectStore('shows', {keyPath: 'id'}); r.result.createObjectStore('meta'); };
-  r.onsuccess = () => ok(r.result); r.onerror = () => ko(r.error);
+  r.onsuccess = () => { r.result.onclose = () => { db = null; }; ok(r.result); }; r.onerror = () => ko(r.error);
 });
-const tx = fn => new Promise((ok, ko) => {
-  const t = db.transaction(['shows', 'meta'], 'readwrite');
-  fn(t.objectStore('shows'), t.objectStore('meta'));
-  t.oncomplete = ok; t.onerror = t.onabort = () => ko(t.error);
-}).catch(() => toast('Enregistrement impossible : la mémoire du téléphone est peut-être pleine.'));
+async function write(fn) { // iOS peut couper la connexion en arrière-plan : on la rouvre et on réessaie
+  for (let n = 0; ; n++) try {
+    db ||= await openDB();
+    return await new Promise((ok, ko) => {
+      const t = db.transaction(['shows', 'meta'], 'readwrite');
+      t.oncomplete = () => ok(); t.onerror = t.onabort = () => ko(t.error);
+      fn(t.objectStore('shows'), t.objectStore('meta'));
+    });
+  } catch (e) { try { db?.close(); } catch {} db = null; if (n) throw e; }
+}
+// Ce qui n'a pas pu être écrit reste dans ces listes et repart au prochain essai.
+const dirtyShows = new Set(), dirtyMeta = new Set();
+async function flush() {
+  const ids = [...dirtyShows], keys = [...dirtyMeta]; dirtyShows.clear(); dirtyMeta.clear();
+  if (!ids.length && !keys.length) return true;
+  try {
+    await write((a, b) => { ids.forEach(i => shows.has(i) ? a.put(shows.get(i)) : a.delete(i)); keys.forEach(k => b.put(meta[k], k)); });
+    if (failed) { failed = false; render(); }
+    return true;
+  } catch { ids.forEach(i => dirtyShows.add(i)); keys.forEach(k => dirtyMeta.add(k)); failed = true; render(); return false; }
+}
 const all = (store, m) => new Promise((ok, ko) => { const r = db.transaction(store).objectStore(store)[m](); r.onsuccess = () => ok(r.result); r.onerror = () => ko(r.error); });
-const save = s => { shows.set(s.id, s); return tx(a => a.put(s)); };
-const remove = s => { shows.delete(s.id); return tx(a => a.delete(s.id)); };
-const setMeta = (k, v) => { meta[k] = v; return tx((a, b) => b.put(v, k)); };
+const save = s => { shows.set(s.id, s); dirtyShows.add(s.id); return flush(); };
+const remove = s => { shows.delete(s.id); dirtyShows.add(s.id); return flush(); };
+const setMeta = (k, v) => { meta[k] = v; dirtyMeta.add(k); return flush(); };
 const newId = () => 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
 /* ---------- Où en est-on ? ---------- */
 const cmp = (a, b) => a[0] - b[0] || a[1] - b[1];
 const key = e => e[0] + '-' + e[1];
 const parse = k => k.split('-').map(Number);
-const aired = e => e[2] > 0 && e[2] <= Date.now();
-const lastSeen = s => s.seen.map(parse).sort(cmp).pop();
+const past = e => e[2] > 0 && e[2] <= Date.now();
+// Sans date chez TVmaze, un épisode est considéré comme sorti si la série est finie ou si un suivant est sorti.
+const aired = (e, s) => e[2] ? past(e) : s.status === 'Ended' || s.eps.some(x => cmp(x, e) > 0 && past(x));
+function lastSeen(s) { // un numéro que TVmaze ne connaît pas ne doit pas masquer les épisodes suivants
+  const known = s.eps?.length && new Set(s.eps.map(key));
+  return (known ? s.seen.filter(k => known.has(k)) : s.seen).map(parse).sort(cmp).pop();
+}
 const code = e => `S${e[0]} E${e[1]}`;
 
 function state(s) {
   const top = lastSeen(s);
   if (s.missing) return {sec: 'missing', top};
   if (!s.eps) return {sec: s.dropped ? 'dropped' : 'pending', top};
+  if (!top && s.seen.length && s.eps.length && !s.dropped) return {sec: 'odd', top: s.seen.map(parse).sort(cmp).pop()};
   // Le prochain épisode est celui qui suit le plus avancé déjà vu : un trou ancien ne fait pas revenir en arrière.
   const after = s.eps.filter(e => !top || cmp(e, top) > 0);
-  const next = after.find(aired), left = after.filter(aired).length;
+  const next = after.find(e => aired(e, s)), left = after.filter(e => aired(e, s)).length;
   const coming = after.find(e => e[2] > Date.now());
   const when = Math.max(s.last || 0, next ? next[2] : 0);
   let sec;
@@ -69,7 +91,7 @@ const pic = (s, big) => { // la grande affiche se rabat sur la petite si elle ma
 function strip(s, st) { // un trait par épisode de la saison en cours
   const at = st.next || st.coming || st.top; if (!at || !s.eps) return '';
   const seen = new Set(s.seen), eps = s.eps.filter(e => e[0] === at[0]);
-  return eps.length > 1 ? `<span class="strip" aria-hidden="true">${eps.map(e => `<i class="${e === st.next ? 'n' : seen.has(key(e)) ? 'v' : aired(e) ? '' : 'f'}"></i>`).join('')}</span>` : '';
+  return eps.length > 1 ? `<span class="strip" aria-hidden="true">${eps.map(e => `<i class="${e === st.next ? 'n' : seen.has(key(e)) ? 'v' : aired(e, s) ? '' : 'f'}"></i>`).join('')}</span>` : '';
 }
 const left = st => st.left > 1 ? plural(st.left, 'épisode') + ' à voir' : 'Un épisode à voir';
 const seenBtn = (s, st, text = '') => `<button class="seen" data-a="seen" data-id="${s.id}" aria-label="Marquer ${code(st.next)} de ${esc(s.name)} comme vu">${CHECK}${text}</button>`;
@@ -89,26 +111,29 @@ let query = '', results = null, linking = null, touching = false, dirty = false;
 function render() {
   if (touching) { dirty = true; return; }
   dirty = false;
+  if (fatal) { $('#main').innerHTML = '<div class="empty"><h2>Stockage indisponible</h2><p>Tes séries ne peuvent pas être lues pour le moment. Ferme l\'appli puis rouvre-la, hors navigation privée.</p><div class="btns"><button class="btn main" data-a="reload">Réessayer</button></div></div>'; return; }
   if (query || linking) return renderSearch();
-  const g = {todo: [], upto: [], pause: [], fresh: [], done: [], dropped: [], missing: [], pending: []};
+  const g = {todo: [], upto: [], pause: [], fresh: [], done: [], dropped: [], missing: [], odd: [], pending: []};
   for (const s of shows.values()) { const st = state(s); g[st.sec].push([s, st]); }
   const byName = (a, b) => a[0].name.localeCompare(b[0].name, 'fr');
   g.todo.sort((a, b) => b[1].when - a[1].when);
   g.pause.sort((a, b) => (b[0].last || 0) - (a[0].last || 0));
   g.upto.sort((a, b) => (a[1].coming?.[2] ?? 9e15) - (b[1].coming?.[2] ?? 9e15) || byName(a, b));
-  for (const k of ['fresh', 'done', 'dropped', 'missing']) g[k].sort(byName);
+  for (const k of ['fresh', 'done', 'dropped', 'missing', 'odd']) g[k].sort(byName);
   if (!shows.size) {
-    $('#main').innerHTML = `<div class="empty"><h2>Reprends où tu en étais</h2><p>Importe le ZIP de TV Time pour retrouver tes séries et tes épisodes vus. Ou cherche une série au-dessus pour l'ajouter.</p><div class="btns"><button class="btn main" data-a="pick">Importer un fichier</button></div></div>`;
+    $('#main').innerHTML = `<div class="empty"><h2>Reprends où tu en étais</h2><p>Importe le ZIP de TV Time pour retrouver tes séries et tes épisodes vus. Ou cherche une série au-dessus pour l'ajouter.</p>${navigator.standalone === false ? '<p>Ajoute d\'abord l\'appli à l\'écran d\'accueil et ouvre-la depuis son icône : ce que tu importes dans Safari n\'y sera pas.</p>' : ''}<div class="btns"><button class="btn main" data-a="pick">Importer un fichier</button></div></div>`;
     return;
   }
   const soon = g.upto.filter(x => x[1].coming), idle = g.upto.filter(x => !x[1].coming);
   const total = shows.size, wait = [...shows.values()].filter(s => !s.eps && !s.missing).length;
-  const old = Date.now() - (meta.backup || meta.start || Date.now()) > 30 * DAY;
+  const old = Date.now() - (meta.backup || meta.start || Date.now()) > 30 * DAY && Date.now() > (meta.snooze || 0);
   $('#main').innerHTML =
-    (wait ? `<div class="note" role="status"><p>${offline ? 'Pas de connexion : la récupération des épisodes reprendra au retour du réseau.' : `Récupération des épisodes : ${total - wait} séries sur ${total}. Garde l'appli ouverte, elle reprendra là où elle en est si tu la fermes.`}</p><div class="bar"><i style="width:${(total - wait) / total * 100}%"></i></div></div>` : '') +
-    (old ? `<div class="note"><p>Ta dernière sauvegarde a plus d'un mois.</p><div class="btns"><button class="btn main" data-a="backup">Sauvegarder</button><button class="btn" data-a="later">Plus tard</button></div></div>` : '') +
+    (failed ? '<div class="note" role="alert"><p>Tes derniers changements ne sont pas enregistrés dans le téléphone. Réessaie, ou fais une sauvegarde avant de fermer l\'appli.</p><div class="btns"><button class="btn main" data-a="retry">Réessayer</button><button class="btn" data-a="backup">Sauvegarder</button></div></div>' : '') +
+    (wait ? `<div class="note" role="status"><p>${offline ? 'Connexion interrompue : nouvel essai dans quelques secondes.' : `Récupération des épisodes : ${total - wait} séries sur ${total}. Garde l'appli ouverte, elle reprendra là où elle en est si tu la fermes.`}</p><div class="bar"><i style="width:${(total - wait) / total * 100}%"></i></div></div>` : '') +
+    (old ? `<div class="note"><p>${meta.backup ? 'Ta dernière sauvegarde a plus d\'un mois.' : 'Tu n\'as pas encore fait de sauvegarde.'}</p><div class="btns"><button class="btn main" data-a="backup">Sauvegarder</button><button class="btn" data-a="later">Plus tard</button></div></div>` : '') +
     `<section><h2>À voir</h2>${g.todo.map((x, i) => (i ? row : hero)(...x)).join('') || `<p class="sub">${wait ? 'Tes séries en cours arrivent.' : 'Rien en attente, tu es à jour.'}</p>`}</section>` +
     (g.missing.length ? `<section><h2>À associer</h2><p class="sub">TVmaze ne les a pas reconnues. Touche une série pour la retrouver.</p>${g.missing.map(x => row(...x)).join('')}</section>` : '') +
+    (g.odd.length ? `<section><h2>À vérifier</h2><p class="sub">TVmaze numérote ces séries autrement. Ouvre-les et touche « Jusqu'ici » sur le dernier épisode vu.</p>${g.odd.map(x => row(...x)).join('')}</section>` : '') +
     (soon.length ? `<section><h2>Bientôt</h2>${soon.map(x => row(...x)).join('')}</section>` : '') +
     '<section>' + fold('idle', 'À jour', idle, 'Aucune date annoncée pour la suite.') + fold('pause', 'En pause', g.pause, 'Rien vu depuis un an. Coche un épisode pour reprendre.') + fold('fresh', 'Pas commencées', g.fresh) + fold('done', 'Terminées', g.done) + fold('dropped', 'Abandonnées', g.dropped) + '</section>' +
     '<footer>Données des séries : <a href="https://www.tvmaze.com" target="_blank" rel="noopener">TVmaze</a>, licence CC BY-SA.</footer>';
@@ -123,13 +148,13 @@ function renderSearch() {
     (linking ? `<div class="note"><p>Choisis la bonne fiche pour <b>${esc(linking.name)}</b>. Tes épisodes vus seront repris.</p><div class="btns"><button class="btn" data-a="clear">Annuler</button><button class="btn" data-a="delete" data-id="${linking.id}">Retirer cette série</button></div></div>` : '') +
     (mine.length ? `<section><h2>Dans ta liste</h2>${mine.map(s => row(s, state(s))).join('')}</section>` : '') +
     `<section><h2>${linking ? 'Résultats' : 'À ajouter'}</h2>` +
-    (results === null ? '<p class="sub">Recherche…</p>' : results === false ? '<p class="sub">Recherche impossible sans connexion. Vérifie ton réseau, puis réessaie.</p>'
+    (results === null ? '<p class="sub">Recherche…</p>' : results === false ? '<p class="sub">Recherche impossible sans connexion. Vérifie ton réseau.</p><div class="btns"><button class="btn" data-a="again">Réessayer</button></div>'
       : found.map(r => `<div class="row small"><button class="go" data-a="add" data-mz="${+r.id}">${pic({name: r.name, img: r.image?.medium})}<span class="txt"><span class="name">${esc(r.name)}</span><span class="sub">${esc([(r.premiered || '').slice(0, 4), r.network?.name || r.webChannel?.name].filter(Boolean).join(', '))}</span></span></button></div>`).join('')
         || '<p class="sub">Aucune autre série trouvée. Essaie le titre original.</p>') + '</section>';
 }
 
 /* ---------- Fiche d'une série ---------- */
-let current = null, openSeason = new Set();
+let dirtyDetail = false, current = null, openSeason = new Set();
 function showDetail(s, fresh) {
   current = s.id; openSeason = new Set();
   const st = state(s), e = st.next || st.coming || st.top;
@@ -139,19 +164,21 @@ function showDetail(s, fresh) {
   $('#dlg').scrollTop = 0;
 }
 function renderDetail() {
+  if (touching) { dirtyDetail = true; return; }
+  dirtyDetail = false;
   const s = shows.get(current); if (!s) return;
   const st = state(s), seen = new Set(s.seen), seasons = new Map();
   for (const e of s.eps || []) seasons.set(e[0], [...(seasons.get(e[0]) || []), e]);
   const big = st.next || st.coming;
-  const line = !s.eps ? 'Épisodes en cours de récupération.' : st.next ? left(st) : st.coming ? `À jour. Sortie : ${day(st.coming[2])}` : s.status === 'Ended' ? 'Série terminée, tout est vu.' : 'À jour, pas de date annoncée.';
+  const line = !s.eps ? 'Épisodes en cours de récupération.' : st.next ? left(st) : st.coming ? `À jour. Sortie : ${day(st.coming[2])}` : st.sec === 'odd' ? 'Numérotation différente chez TVmaze.' : s.status === 'Ended' ? (s.eps.every(e => seen.has(key(e))) ? 'Série terminée, tout est vu.' : 'Série terminée.') : 'À jour, pas de date annoncée.';
   const y = $('#dlg').scrollTop;
   $('#sheet').innerHTML = `<div class="dh"><div class="wrap"><button class="icon" data-a="close" aria-label="Retour"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><h2>${esc(s.name)}</h2></div></div><div class="wrap db">
   <div class="now">${pic(s, true)}<div class="txt">${big ? `<span class="sub">${st.next ? 'Prochain épisode' : 'Prochaine sortie'}</span><span class="num">${code(big)}</span>` : ''}<p>${line}</p></div></div>${strip(s, st)}
-  ${!s.seen.length && s.eps ? '<div class="note"><p>Déjà commencée ? Touche « Jusqu\'ici » sur le dernier épisode vu.</p></div>' : ''}` +
+  ${s.eps && (!s.seen.length || st.sec === 'odd') ? '<div class="note"><p>Déjà commencée ? Touche « Jusqu\'ici » sur le dernier épisode vu.</p></div>' : ''}` +
   [...seasons].map(([n, eps]) => {
     const v = eps.filter(e => seen.has(key(e))).length;
     return `<details data-season="${n}" ${openSeason.has(n) ? 'open' : ''}><summary><h2>Saison ${n}</h2><span class="count">${v} sur ${eps.length}</span></summary>${openSeason.has(n) ? eps.map(e => {
-      const on = seen.has(key(e)), ok = aired(e) || on;
+      const on = seen.has(key(e)), ok = aired(e, s) || on;
       return `<div class="ep${e === st.next ? ' next' : ''}"><button class="tick" data-a="tick" data-k="${key(e)}" aria-pressed="${on}" ${ok ? '' : 'disabled'}><span class="box">${CHECK}</span><span class="en">${e[1]}</span><span class="txt">${esc(e[3])}${ok ? '' : `<span class="sub">${e[2] ? day(e[2]) : 'date inconnue'}</span>`}</span></button>${ok && !on ? `<button class="upto" data-a="upto" data-k="${key(e)}">Jusqu'ici</button>` : ''}</div>`;
     }).join('') : ''}</details>`;
   }).join('') +
@@ -181,14 +208,21 @@ const refresh = () => { render(); if (current && $('#dlg').open) renderDetail();
 function change(s, fn, text) {
   const before = structuredClone(s);
   fn(s); save(s); refresh();
-  toast(text, () => { save(Object.assign(shows.get(before.id) || before, {seen: before.seen, last: before.last, dropped: before.dropped})); refresh(); });
+  toast(text, () => { const now = shows.get(before.id); if (!now) return; save(Object.assign(now, {seen: before.seen, last: before.last, dropped: before.dropped})); refresh(); });
 }
 function mark(s, list, text) {
   change(s, x => { x.seen = [...new Set([...x.seen, ...list.map(key)])]; x.last = Date.now(); x.dropped = false; }, text);
 }
+let lastTap = {};
 const actions = {
+  reload: () => location.reload(),
+  retry: async () => { if (await flush()) toast('Changements enregistrés'); },
   open: b => { const s = shows.get(b.dataset.id); showDetail(s); if (!s.eps) pump(); },
-  seen: b => { const s = shows.get(b.dataset.id), n = state(s).next; if (n) mark(s, [n], `${s.name} : ${code(n)} vu`); },
+  seen: b => {
+    // La liste se réordonne après un « vu » : un double appui ne doit pas cocher la série qui a pris la place.
+    if (Date.now() - lastTap.at < 600 && lastTap.id !== b.dataset.id) return;
+    lastTap = {at: Date.now(), id: b.dataset.id};
+    const s = shows.get(b.dataset.id), n = state(s).next; if (n) mark(s, [n], `${s.name} : ${code(n)} vu`); },
   tick: b => {
     const s = shows.get(current), e = s.eps.find(x => key(x) === b.dataset.k);
     if (s.seen.includes(b.dataset.k)) change(s, x => { x.seen = x.seen.filter(k => k !== b.dataset.k); }, code(e) + ' décoché');
@@ -196,7 +230,7 @@ const actions = {
   },
   upto: b => {
     const s = shows.get(current), e = parse(b.dataset.k);
-    mark(s, s.eps.filter(x => cmp(x, e) <= 0 && aired(x)), 'Vu jusqu\'à ' + code(e));
+    mark(s, s.eps.filter(x => cmp(x, e) <= 0 && aired(x, s)), 'Vu jusqu\'à ' + code(e));
   },
   drop: () => { const s = shows.get(current), d = !s.dropped; change(s, x => { x.dropped = d; if (!d) x.last = Date.now(); }, d ? 'Série abandonnée' : 'Série reprise'); },
   delete: b => {
@@ -208,21 +242,27 @@ const actions = {
   add: async b => {
     const r = results.find(x => x.id === +b.dataset.mz), target = linking;
     const same = [...shows.values()].find(s => s.mz === r.id && s !== target);
-    let s = target || {id: newId(), name: r.name, seen: [], last: Date.now()};
-    if (target && same) { same.seen = [...new Set([...same.seen, ...target.seen])]; same.last = Math.max(same.last || 0, target.last || 0); await remove(target); s = same; }
-    else if (same) s = same;
-    fill(s, r); s.missing = false; await save(s);
-    start(); linking = null; clearSearch(); showDetail(s, true);
-    try { if (!s.eps) { await loadEps(s); showDetail(s, true); render(); } } catch { offline = true; toast('Pas de connexion : les épisodes arriveront au retour du réseau.'); }
+    const before = target && [target, same].filter(Boolean).map(x => structuredClone(x));
+    let s = target || same || {id: newId(), name: r.name, seen: [], last: Date.now()};
+    if (target && same) { absorb(same, target); s = same; }
+    else { if (s.mz !== r.id) s.eps = null; fill(s, r); s.missing = false; }
+    save(s); start(); linking = null; clearSearch(); showDetail(s);
+    if (target) toast(target.name + ' associée', () => { before.forEach(x => { shows.set(x.id, x); dirtyShows.add(x.id); }); flush(); if ($('#dlg').open) $('#dlg').close(); render(); });
+    if (s.eps) return;
+    try { await loadEps(s); } catch { pump(); return; }
+    if (current === s.id && $('#dlg').open) showDetail(s); // sinon il est passé à autre chose
+    render();
   },
   link: b => { linking = shows.get(b.dataset.id); $('#q').value = query = linking.name.replace(/\s*\(\d{4}\)$/, ''); results = null; scrollTo(0, 0); render(); search(); },
   clear: () => { linking = null; clearSearch(); },
+  again: () => { results = null; render(); search(); },
   settings, close: () => $('#dlg').close(),
   undo: () => { const f = undo; undo = null; $('#toast').hidePopover(); f?.(); },
   pick: () => $('#file').click(),
-  later: () => { setMeta('backup', Date.now() - 23 * DAY); render(); },
+  later: () => { setMeta('snooze', Date.now() + 7 * DAY); render(); },
   backup
 };
+document.addEventListener('click', () => { touching = false; }, true);
 document.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (b) actions[b.dataset.a](b); });
 document.addEventListener('click', e => { // sections repliées, remplies seulement à l'ouverture
   const sum = e.target.closest('summary'); if (!sum) return;
@@ -233,7 +273,7 @@ document.addEventListener('click', e => { // sections repliées, remplies seulem
 });
 document.addEventListener('error', e => { const i = e.target; if (i.tagName !== 'IMG') return; if (i.dataset.small) { i.src = i.dataset.small; delete i.dataset.small; } else i.remove(); }, true);
 document.addEventListener('pointerdown', () => { touching = true; }, true);
-for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => setTimeout(() => { touching = false; if (dirty) render(); }, 60), true);
+for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => setTimeout(() => { touching = false; if (dirty) render(); if (dirtyDetail && $('#dlg').open) renderDetail(); }, 60), true);
 $('#dlg').addEventListener('close', () => {
   const t = $('#toast'), on = t.matches(':popover-open');
   if (t.parentElement !== document.body) { document.body.append(t); if (on) t.showPopover(); }
@@ -244,10 +284,10 @@ $('#dlg').addEventListener('close', () => {
 let typing;
 function clearSearch() { query = ''; results = null; $('#q').value = ''; $('#clear').hidden = true; render(); }
 $('#q').addEventListener('input', e => {
-  query = e.target.value.trim(); $('#clear').hidden = !e.target.value; results = null; render();
+  query = e.target.value.trim(); if (!query) linking = null; $('#clear').hidden = !e.target.value; results = null; render();
   clearTimeout(typing); if (query) typing = setTimeout(search, 400);
 });
-$('#q').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); });
+$('#q').addEventListener('keydown', e => { if (e.key !== 'Enter') return; e.target.blur(); if (query && !results) { results = null; render(); search(); } });
 async function search() {
   const q = query;
   let r; try { r = (await api('/search/shows?q=' + encodeURIComponent(q), true) || []).map(x => x.show); } catch { r = false; }
@@ -265,37 +305,55 @@ async function api(path, urgent) {
     const r = await fetch('https://api.tvmaze.com' + path);
     if (r.status === 404) return null;
     if (r.ok) { offline = false; return r.json(); }
-    if (n > 5) throw Error('TVmaze ' + r.status);
+    if (n > (r.status === 429 ? 8 : 2)) throw Error('TVmaze ' + r.status);
     await sleep(r.status === 429 ? 5000 : 2000 * (n + 1));
   }
 }
 function fill(s, r) { s.mz = r.id; s.img = r.image?.medium?.replace(/^http:/, 'https:') || ''; s.status = r.status; s.upd = r.updated; s.name ||= r.name; }
+const ids = s => [s.tvdb, ...(s.alt || [])].filter(Boolean);
+function absorb(into, from) { // deux fiches pour la même série : on réunit tout dans la première
+  into.seen = [...new Set([...into.seen, ...from.seen])];
+  into.last = Math.max(into.last || 0, from.last || 0);
+  into.dropped = !!(into.dropped && from.dropped);
+  const other = [...new Set([...ids(into), ...ids(from)])]; into.tvdb = other.shift(); into.alt = other;
+  shows.delete(from.id); dirtyShows.add(from.id).add(into.id);
+  if (current === from.id) current = into.id;
+}
+const twin = s => s.mz && [...shows.values()].find(x => x !== s && x.mz === s.mz);
 async function loadEps(s) {
-  const list = await api(`/shows/${s.mz}/episodes`);
-  if (!list) { s.missing = true; s.mz = null; await save(s); return; }
+  const mz = s.mz, list = await api(`/shows/${mz}/episodes`);
+  if (shows.get(s.id) !== s || s.mz !== mz) return; // supprimée ou réassociée entre-temps
+  if (!list) { s.missing = true; s.mz = null; s.stale = false; await save(s); return; }
   s.eps = list.filter(e => e.season > 0 && e.number).map(e => [e.season, e.number, Date.parse(e.airstamp || e.airdate || '') || 0, e.name || '']).sort(cmp);
   s.stale = false;
   await save(s);
 }
-let pumping = false;
+let pumping = false, again; const skip = new Map();
 async function pump() { // complète les séries en attente, les plus récentes d'abord
-  if (pumping) return; pumping = true;
-  try {
-    for (;;) {
-      const s = [...shows.values()].filter(x => !x.missing && (!x.eps || x.stale)).sort((a, b) => (b.last || 0) - (a.last || 0))[0];
-      if (!s) break;
+  if (pumping) return; pumping = true; clearTimeout(again);
+  let lost = false;
+  while (!lost) {
+    const s = [...shows.values()].filter(x => !x.missing && (!x.eps || x.stale) && !(skip.get(x.id) > Date.now())).sort((a, b) => (b.last || 0) - (a.last || 0))[0];
+    if (!s) break;
+    try {
       if (!s.mz || s.stale) {
-        const r = s.mz ? await api('/shows/' + s.mz) : s.tvdb ? await api('/lookup/shows?thetvdb=' + encodeURIComponent(s.tvdb)) : null;
-        if (!shows.has(s.id)) continue;
+        let r = null;
+        if (s.mz) r = await api('/shows/' + s.mz);
+        else for (const id of ids(s)) if (r = await api('/lookup/shows?thetvdb=' + encodeURIComponent(id))) break;
+        if (shows.get(s.id) !== s) continue;
         if (!r) { s.missing = true; s.stale = false; await save(s); render(); continue; }
         fill(s, r);
+        const t = twin(s); if (t) { absorb(t, s); await flush(); refresh(); continue; }
       }
       await loadEps(s);
-      if (!shows.has(s.id)) { await remove(s); continue; }
-      refresh();
+    } catch (e) {
+      if (e instanceof TypeError) lost = offline = true; // réseau coupé
+      else skip.set(s.id, Date.now() + 10 * 6e4); // cette série pose problème : on passe aux suivantes
     }
-  } catch { offline = true; }
+    render(); if (current === s.id && $('#dlg').open) renderDetail();
+  }
   pumping = false; render();
+  if (lost || skip.size) again = setTimeout(() => { if (!document.hidden) pump(); }, lost ? 15e3 : 10 * 6e4);
 }
 async function update() { // au plus toutes les 6 h : ne recharge que les séries modifiées sur TVmaze
   await pump();
@@ -303,12 +361,12 @@ async function update() { // au plus toutes les 6 h : ne recharge que les série
   if (!shows.size || age < DAY / 4) return;
   try {
     const u = age < 27 * DAY ? await api('/updates/shows?since=' + (age < DAY * .9 ? 'day' : age < 6 * DAY ? 'week' : 'month')) : await api('/updates/shows');
-    for (const s of shows.values()) if (s.mz && u?.[s.mz] > (s.upd || 0)) { s.stale = true; await save(s); }
-    await setMeta('checked', Date.now()); await pump();
+    for (const s of shows.values()) if (s.mz && u?.[s.mz] > (s.upd || 0)) { s.stale = true; dirtyShows.add(s.id); }
+    if (await setMeta('checked', Date.now())) await pump();
   } catch { offline = true; }
 }
 addEventListener('online', () => { offline = false; update(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { render(); update(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !fatal) { flush(); render(); update(); } });
 
 /* ---------- Import et sauvegarde ---------- */
 async function unzip(buf, name) {
@@ -349,31 +407,37 @@ function fromTVTime(text) {
     const s = +(r.s_no || r.season_number), n = +(r.ep_no || r.episode_number);
     if (s > 0 && n > 0) eps.get(r.s_id).add(s + '-' + n);
   }
-  const list = rows.filter(r => r.key.startsWith('user-series')), known = new Set(list.map(r => r.s_id));
+  const list = rows.filter(r => r.key.startsWith('user-series')), known = new Set(list.map(r => r.s_id)), used = new Set(known);
   for (const r of list) {
-    let id = r.s_id;
-    // Certaines séries ont changé de numéro chez TV Time : on retrouve leurs épisodes par le titre.
-    if (!eps.has(id)) id = [...names].find(([k, n]) => n === r.series_name && !known.has(k))?.[0] || id;
-    const seen = [...(eps.get(id) || [])];
-    if (r.is_followed !== 'true' && !seen.length) continue;
+    let id = r.s_id; const alt = [];
+    // Certaines séries ont changé de numéro chez TV Time : on réunit leurs épisodes par le titre.
+    const seen = new Set(eps.get(id) || []);
+    for (const [k, n] of names) if (k !== id && n === r.series_name && !known.has(k)) { eps.get(k).forEach(x => seen.add(x)); alt.push(k); used.add(k); }
+    if (!eps.has(id) && alt.length) alt.push(id), id = alt.shift();
+    if (r.is_followed !== 'true' && !seen.size) continue;
     const w = /watch_date:([\d.e+]+)/.exec(r.most_recent_ep_watched);
-    out.push({id: newId(), tvdb: id, name: r.series_name, seen, last: seen.length && w ? Math.round(+w[1] / 1000) : 0, dropped: r.is_archived === 'true' || r.is_followed !== 'true'});
+    out.push({id: newId(), tvdb: id, alt, name: r.series_name, seen: [...seen], last: seen.size && w ? Math.round(+w[1] / 1000) : 0, dropped: r.is_archived === 'true' || r.is_followed !== 'true'});
   }
+  out.ignored = [...names.keys()].filter(k => !used.has(k)).length; // épisodes de séries absentes de la liste TV Time
   return out;
 }
 const start = () => { if (!meta.start) setMeta('start', Date.now()); navigator.storage?.persist?.(); };
 async function merge(list) {
-  const by = new Map(); for (const s of shows.values()) { if (s.tvdb) by.set('t' + s.tvdb, s); if (s.mz) by.set('m' + s.mz, s); }
-  const put = [];
+  const by = new Map(), keys = s => [...ids(s).map(i => 't' + i), ...(s.mz ? ['m' + s.mz] : []), ...(!s.mz && !ids(s).length ? ['n' + s.name] : [])];
+  const index = s => keys(s).forEach(k => by.set(k, s));
+  shows.forEach(index);
   for (const n of list) {
-    const s = by.get('t' + n.tvdb) || by.get('m' + n.mz);
-    if (s) { s.seen = [...new Set([...s.seen, ...n.seen])]; s.last = Math.max(s.last || 0, n.last || 0); put.push(s); }
-    else { shows.set(n.id, n); put.push(n); }
+    const s = keys(n).map(k => by.get(k)).find(Boolean);
+    if (s) {
+      s.seen = [...new Set([...s.seen, ...n.seen])]; s.last = Math.max(s.last || 0, n.last || 0);
+      if (s.missing && n.mz) { s.mz = n.mz; s.missing = false; s.stale = true; }
+    } else shows.set(n.id, n);
+    index(s || n); dirtyShows.add((s || n).id);
   }
-  await tx(a => put.forEach(s => a.put(s)));
+  return flush();
 }
 $('#file').addEventListener('change', async e => {
-  const f = e.target.files[0]; if (!f) return;
+  const f = e.target.files[0]; if (!f || fatal) return;
   try {
     const buf = await f.arrayBuffer(), head = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
     let list;
@@ -382,19 +446,20 @@ $('#file').addEventListener('change', async e => {
       const t = new TextDecoder().decode(buf);
       if (t.trimStart()[0] === '{') {
         const j = JSON.parse(t); if (j.app !== 'mes-series' || !Array.isArray(j.shows)) throw Error('format');
-        list = j.shows.map(s => ({id: newId(), tvdb: s.tvdb, mz: s.mz, name: String(s.name), seen: (s.seen || []).filter(k => /^\d+-\d+$/.test(k)), last: +s.last || 0, dropped: !!s.dropped, stale: !!s.mz}));
+        list = j.shows.map(s => ({id: newId(), tvdb: s.tvdb, alt: Array.isArray(s.alt) ? s.alt.map(String) : [], mz: s.mz, name: String(s.name), seen: (s.seen || []).filter(k => /^\d+-\d+$/.test(k)), last: +s.last || 0, dropped: !!s.dropped, stale: !!s.mz}));
       } else list = fromTVTime(t);
     }
-    await merge(list); start();
+    const ok = await merge(list); if (ok) start();
     if ($('#dlg').open) $('#dlg').close();
     render(); scrollTo(0, 0);
-    toast(`${plural(list.length, 'série')} et ${plural(list.reduce((n, s) => n + s.seen.length, 0), 'épisode')} importés`);
+    if (ok) toast(`${plural(list.length, 'série')} et ${plural(list.reduce((n, s) => n + s.seen.length, 0), 'épisode')} importés` + (list.ignored ? `. ${plural(list.ignored, 'série')} hors de ta liste TV Time laissées de côté.` : ''));
     pump();
   } catch { toast('Fichier non reconnu. Choisis le ZIP de TV Time ou une sauvegarde de cette appli.'); }
   e.target.value = '';
 });
 async function backup() {
-  const data = JSON.stringify({app: 'mes-series', date: new Date().toISOString(), shows: [...shows.values()].map(({tvdb, mz, name, seen, last, dropped}) => ({tvdb, mz, name, seen, last, dropped}))});
+  if (fatal || !shows.size) return toast('Aucune série à sauvegarder.');
+  const data = JSON.stringify({app: 'mes-series', date: new Date().toISOString(), shows: [...shows.values()].map(({tvdb, alt, mz, name, seen, last, dropped}) => ({tvdb, alt, mz, name, seen, last, dropped}))});
   const d = new Date(), f = new File([data], `mes-series-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`, {type: 'application/json'});
   try {
     if (matchMedia('(pointer:coarse)').matches && navigator.canShare?.({files: [f]})) await navigator.share({files: [f]});
@@ -411,7 +476,9 @@ async function backup() {
     for (const s of await all('shows', 'getAll')) shows.set(s.id, s);
     const [k, v] = await Promise.all([all('meta', 'getAllKeys'), all('meta', 'getAll')]);
     k.forEach((x, i) => { meta[x] = v[i]; });
-  } catch { $('#main').innerHTML = '<div class="empty"><h2>Stockage indisponible</h2><p>Ouvre l\'appli hors navigation privée pour enregistrer tes séries.</p></div>'; return; }
+  } catch { fatal = true; render(); return; }
+  for (const s of [...shows.values()]) { const o = shows.has(s.id) && twin(s); if (o) absorb(s, o); }
+  flush();
   render(); update();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
