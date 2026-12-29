@@ -1,6 +1,6 @@
 'use strict';
 /* Mes séries : données dans IndexedDB, catalogue TVmaze.
-   Une série = {id, tvdb, mz, name, img, status, upd, eps:[[saison,numéro,diffusion ms|0,titre]], seen:['s-n'], last, dropped, missing, stale, alt:[autres numéros TheTVDB]} */
+   Une série = {id, tvdb, mz, name, img, status, upd, eps:[[saison,numéro,diffusion ms|0,titre,durée min|0]], seen:['s-n'], last, dropped, paused, missing, stale, alt:[autres numéros TheTVDB]} */
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const DAY = 864e5, YEAR = 365 * DAY;
@@ -66,10 +66,16 @@ function state(s) {
   const when = Math.max(s.last || 0, next ? next[2] : 0);
   let sec;
   if (s.dropped) sec = 'dropped';
+  else if (next && s.paused) sec = 'pause';
   else if (next) sec = !top && !s.last ? 'fresh' : when > Date.now() - YEAR ? 'todo' : 'pause';
   else sec = coming || s.status !== 'Ended' ? 'upto' : 'done';
-  return {sec, top, next, left, coming, when};
+  const up = next || coming;
+  // Nouvelle saison : la suite commence une saison sortie après le dernier épisode regardé.
+  const fresh = !!(up && top && up[0] > top[0] && up[2] > (s.last || 0) && !s.eps.some(e => e[0] === up[0] && e[1] < up[1]));
+  return {sec, top, next, left, coming, when, fresh};
 }
+// Séries enregistrées avant l'ajout des durées : à recharger seulement si elles sont dans « À voir ».
+const noTime = s => !!s.eps?.length && s.eps[0].length < 5 && state(s).sec === 'todo';
 
 /* ---------- Dates ---------- */
 function day(ms) {
@@ -93,13 +99,15 @@ function strip(s, st) { // un trait par épisode de la saison en cours
   const seen = new Set(s.seen), eps = s.eps.filter(e => e[0] === at[0]);
   return eps.length > 1 ? `<span class="strip" aria-hidden="true">${eps.map(e => `<i class="${e === st.next ? 'n' : seen.has(key(e)) ? 'v' : aired(e, s) ? '' : 'f'}"></i>`).join('')}</span>` : '';
 }
+const time = e => !e?.[4] ? '' : e[4] < 60 ? e[4] + ' min' : Math.floor(e[4] / 60) + ' h' + (e[4] % 60 ? ' ' + String(e[4] % 60).padStart(2, '0') : '');
+const isNew = st => st.fresh ? '<span class="new">Nouvelle saison</span>' : '';
 const left = st => st.left > 1 ? plural(st.left, 'épisode') + ' à voir' : 'Un épisode à voir';
 const seenBtn = (s, st, text = '') => `<button class="seen" data-a="seen" data-id="${s.id}" aria-label="Marquer ${code(st.next)} de ${esc(s.name)} comme vu">${CHECK}${text}</button>`;
-const hero = (s, st) => `<div class="hero" data-show="${esc(s.name)}"><button class="go" data-a="open" data-id="${s.id}">${pic(s, true)}<span class="txt"><span class="name">${esc(s.name)}</span><span class="num">${code(st.next)}</span><span class="sub">${esc(st.next[3])}</span><span class="sub">${left(st)}</span></span></button>${strip(s, st)}${seenBtn(s, st, 'Épisode vu')}</div>`;
+const hero = (s, st) => `<div class="hero" data-show="${esc(s.name)}"><button class="go" data-a="open" data-id="${s.id}">${pic(s, true)}<span class="txt">${isNew(st)}<span class="name">${esc(s.name)}</span><span class="num">${code(st.next)}</span><span class="sub">${esc(st.next[3])}</span>${time(st.next) && `<span class="sub">${time(st.next)}</span>`}<span class="sub">${left(st)}</span></span></button>${strip(s, st)}${seenBtn(s, st, 'Épisode vu')}</div>`;
 function row(s, st) {
   const open = `class="go" data-a="${st.sec === 'missing' ? 'link' : 'open'}" data-id="${s.id}"`;
-  if (st.sec === 'todo') return `<div class="row" data-show="${esc(s.name)}"><button ${open}>${pic(s)}<span class="txt"><span class="name">${esc(s.name)}</span><span class="num">${code(st.next)}</span>${strip(s, st)}</span></button>${seenBtn(s, st)}</div>`;
-  if (st.sec === 'upto' && st.coming) return `<div class="row date"><button ${open}><span class="when">${day(st.coming[2])}</span><span class="txt"><span class="name">${esc(s.name)}</span><span class="sub">${code(st.coming)}</span></span>${pic(s)}</button></div>`;
+  if (st.sec === 'todo') return `<div class="row" data-show="${esc(s.name)}"><button ${open}>${pic(s)}<span class="txt">${isNew(st)}<span class="name">${esc(s.name)}</span><span class="line"><span class="num">${code(st.next)}</span><span class="sub">${time(st.next)}</span></span>${strip(s, st)}</span></button>${seenBtn(s, st)}</div>`;
+  if (st.sec === 'upto' && st.coming) return `<div class="row date"><button ${open}><span class="when">${day(st.coming[2])}</span><span class="txt">${isNew(st)}<span class="name">${esc(s.name)}</span><span class="sub">${code(st.coming)}</span></span>${pic(s)}</button></div>`;
   const sub = st.sec === 'pause' ? 'Prochain : ' + code(st.next) : st.top ? 'Vu jusqu\'à ' + code(st.top) : 'Pas commencée';
   return `<div class="row small"><button ${open}>${pic(s)}<span class="txt"><span class="name">${esc(s.name)}</span><span class="sub">${sub}</span></span></button></div>`;
 }
@@ -107,7 +115,8 @@ const tile = (s, st) => `<button class="tile" data-a="open" data-id="${s.id}">${
 const unfolded = new Set();
 const fold = (id, title, list, hint = '') => list.length ? `<details data-fold="${id}" ${unfolded.has(id) ? 'open' : ''}><summary><h2>${title}</h2><span class="count">${list.length}</span></summary>${hint && `<p class="sub">${hint}</p>`}${unfolded.has(id) ? `<div class="wall">${list.map(x => tile(...x)).join('')}</div>` : ''}</details>` : '';
 
-let query = '', results = null, linking = null, touching = false, dirty = false;
+const LIMITS = [[0, 'Tout'], [30, '30 min'], [45, '45 min'], [60, '1 h']];
+let limit = 0, query = '', results = null, linking = null, touching = false, dirty = false;
 function render() {
   if (touching) { dirty = true; return; }
   dirty = false;
@@ -124,6 +133,10 @@ function render() {
     $('#main').innerHTML = `<div class="empty"><h2>Reprends où tu en étais</h2><p>Importe le ZIP de TV Time pour retrouver tes séries et tes épisodes vus. Ou cherche une série au-dessus pour l'ajouter.</p>${navigator.standalone === false ? '<p>Ajoute d\'abord l\'appli à l\'écran d\'accueil et ouvre-la depuis son icône : ce que tu importes dans Safari n\'y sera pas.</p>' : ''}<div class="btns"><button class="btn main" data-a="pick">Importer un fichier</button></div></div>`;
     return;
   }
+  // Tolérance de 10 % : un épisode de 32 minutes convient à qui a une demi-heure.
+  const fits = g.todo.filter(x => !limit || (x[1].next[4] && x[1].next[4] <= limit * 1.1));
+  const unknown = limit ? g.todo.filter(x => !x[1].next[4]).length : 0;
+  const chips = limit || (g.todo.length > 1 && g.todo.some(x => x[1].next[4])) ? `<div class="chips" role="group" aria-label="Temps disponible"><span>J'ai</span>${LIMITS.map(([m, l]) => `<button data-a="limit" data-m="${m}" aria-pressed="${m === limit}">${l}</button>`).join('')}</div>` : '';
   const soon = g.upto.filter(x => x[1].coming), idle = g.upto.filter(x => !x[1].coming);
   const total = shows.size, wait = [...shows.values()].filter(s => !s.eps && !s.missing).length;
   const old = Date.now() - (meta.backup || meta.start || Date.now()) > 30 * DAY && Date.now() > (meta.snooze || 0);
@@ -131,11 +144,11 @@ function render() {
     (failed ? '<div class="note" role="alert"><p>Tes derniers changements ne sont pas enregistrés dans le téléphone. Réessaie, ou fais une sauvegarde avant de fermer l\'appli.</p><div class="btns"><button class="btn main" data-a="retry">Réessayer</button><button class="btn" data-a="backup">Sauvegarder</button></div></div>' : '') +
     (wait ? `<div class="note" role="status"><p>${offline ? 'Connexion interrompue : nouvel essai dans quelques secondes.' : `Récupération des épisodes : ${total - wait} séries sur ${total}. Garde l'appli ouverte, elle reprendra là où elle en est si tu la fermes.`}</p><div class="bar"><i style="width:${(total - wait) / total * 100}%"></i></div></div>` : '') +
     (old ? `<div class="note"><p>${meta.backup ? 'Ta dernière sauvegarde a plus d\'un mois.' : 'Tu n\'as pas encore fait de sauvegarde.'}</p><div class="btns"><button class="btn main" data-a="backup">Sauvegarder</button><button class="btn" data-a="later">Plus tard</button></div></div>` : '') +
-    `<section><h2>À voir</h2>${g.todo.map((x, i) => (i ? row : hero)(...x)).join('') || `<p class="sub">${wait ? 'Tes séries en cours arrivent.' : 'Rien en attente, tu es à jour.'}</p>`}</section>` +
+    `<section><h2>À voir</h2>${chips}${fits.map((x, i) => (i ? row : hero)(...x)).join('') || `<p class="sub">${limit ? 'Aucun épisode ne tient dans ce temps.' : wait ? 'Tes séries en cours arrivent.' : 'Rien en attente, tu es à jour.'}</p>`}${unknown ? `<p class="sub">${plural(unknown, 'série')} sans durée connue, non affichée${unknown > 1 ? 's' : ''}.</p>` : ''}</section>` +
     (g.missing.length ? `<section><h2>À associer</h2><p class="sub">TVmaze ne les a pas reconnues. Touche une série pour la retrouver.</p>${g.missing.map(x => row(...x)).join('')}</section>` : '') +
     (g.odd.length ? `<section><h2>À vérifier</h2><p class="sub">TVmaze numérote ces séries autrement. Ouvre-les et touche « Jusqu'ici » sur le dernier épisode vu.</p>${g.odd.map(x => row(...x)).join('')}</section>` : '') +
     (soon.length ? `<section><h2>Bientôt</h2>${soon.map(x => row(...x)).join('')}</section>` : '') +
-    '<section>' + fold('idle', 'À jour', idle, 'Aucune date annoncée pour la suite.') + fold('pause', 'En pause', g.pause, 'Rien vu depuis un an. Coche un épisode pour reprendre.') + fold('fresh', 'Pas commencées', g.fresh) + fold('done', 'Terminées', g.done) + fold('dropped', 'Abandonnées', g.dropped) + '</section>' +
+    '<section>' + fold('idle', 'À jour', idle, 'Aucune date annoncée pour la suite.') + fold('pause', 'En pause', g.pause, 'Mises en pause, ou rien vu depuis un an. Ouvre une série pour la reprendre.') + fold('fresh', 'Pas commencées', g.fresh) + fold('done', 'Terminées', g.done) + fold('dropped', 'Abandonnées', g.dropped) + '</section>' +
     '<footer>Données des séries : <a href="https://www.tvmaze.com" target="_blank" rel="noopener">TVmaze</a>, licence CC BY-SA.</footer>';
 }
 
@@ -173,7 +186,8 @@ function renderDetail() {
   const line = !s.eps ? 'Épisodes en cours de récupération.' : st.next ? left(st) : st.coming ? `À jour. Sortie : ${day(st.coming[2])}` : st.sec === 'odd' ? 'Numérotation différente chez TVmaze.' : s.status === 'Ended' ? (s.eps.every(e => seen.has(key(e))) ? 'Série terminée, tout est vu.' : 'Série terminée.') : 'À jour, pas de date annoncée.';
   const y = $('#dlg').scrollTop;
   $('#sheet').innerHTML = `<div class="dh"><div class="wrap"><button class="icon" data-a="close" aria-label="Retour"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><h2>${esc(s.name)}</h2></div></div><div class="wrap db">
-  <div class="now">${pic(s, true)}<div class="txt">${big ? `<span class="sub">${st.next ? 'Prochain épisode' : 'Prochaine sortie'}</span><span class="num">${code(big)}</span>` : ''}<p>${line}</p></div></div>${strip(s, st)}
+  <div class="now">${pic(s, true)}<div class="txt">${big ? `<span class="sub">${st.next ? 'Prochain épisode' : 'Prochaine sortie'}</span><span class="num">${code(big)}</span>` : ''}${isNew(st)}${time(big) && `<span class="sub">${time(big)}</span>`}<p>${line}</p></div></div>${strip(s, st)}
+  ${st.next && !s.dropped ? `<div class="btns"><button class="btn" data-a="pause">${st.sec === 'pause' ? 'Reprendre' : 'Mettre en pause'}</button></div>` : ''}
   ${s.eps && (!s.seen.length || st.sec === 'odd') ? '<div class="note"><p>Déjà commencée ? Touche « Jusqu\'ici » sur le dernier épisode vu.</p></div>' : ''}` +
   [...seasons].map(([n, eps]) => {
     const v = eps.filter(e => seen.has(key(e))).length;
@@ -208,10 +222,10 @@ const refresh = () => { render(); if (current && $('#dlg').open) renderDetail();
 function change(s, fn, text) {
   const before = structuredClone(s);
   fn(s); save(s); refresh();
-  toast(text, () => { const now = shows.get(before.id); if (!now) return; save(Object.assign(now, {seen: before.seen, last: before.last, dropped: before.dropped})); refresh(); });
+  toast(text, () => { const now = shows.get(before.id); if (!now) return; save(Object.assign(now, {seen: before.seen, last: before.last, dropped: before.dropped, paused: before.paused})); refresh(); });
 }
 function mark(s, list, text) {
-  change(s, x => { x.seen = [...new Set([...x.seen, ...list.map(key)])]; x.last = Date.now(); x.dropped = false; }, text);
+  change(s, x => { x.seen = [...new Set([...x.seen, ...list.map(key)])]; x.last = Date.now(); x.dropped = x.paused = false; }, text);
 }
 let lastTap = {};
 const actions = {
@@ -232,7 +246,13 @@ const actions = {
     const s = shows.get(current), e = parse(b.dataset.k);
     mark(s, s.eps.filter(x => cmp(x, e) <= 0 && aired(x, s)), 'Vu jusqu\'à ' + code(e));
   },
-  drop: () => { const s = shows.get(current), d = !s.dropped; change(s, x => { x.dropped = d; if (!d) x.last = Date.now(); }, d ? 'Série abandonnée' : 'Série reprise'); },
+  limit: b => { limit = +b.dataset.m; render(); },
+  pause: () => {
+    const s = shows.get(current), on = state(s).sec !== 'pause';
+    change(s, x => { x.paused = on; if (!on) x.last = Date.now(); }, on ? 'Série en pause' : 'Série reprise');
+    if (!on) pump();
+  },
+  drop: () => { const s = shows.get(current), d = !s.dropped; change(s, x => { x.dropped = d; if (!d) { x.last = Date.now(); x.paused = false; } }, d ? 'Série abandonnée' : 'Série reprise'); },
   delete: b => {
     const s = shows.get(b.dataset.id); remove(s);
     if ($('#dlg').open) $('#dlg').close();
@@ -314,7 +334,7 @@ const ids = s => [s.tvdb, ...(s.alt || [])].filter(Boolean);
 function absorb(into, from) { // deux fiches pour la même série : on réunit tout dans la première
   into.seen = [...new Set([...into.seen, ...from.seen])];
   into.last = Math.max(into.last || 0, from.last || 0);
-  into.dropped = !!(into.dropped && from.dropped);
+  into.dropped = !!(into.dropped && from.dropped); into.paused = !!(into.paused && from.paused);
   const other = [...new Set([...ids(into), ...ids(from)])]; into.tvdb = other.shift(); into.alt = other;
   shows.delete(from.id); dirtyShows.add(from.id).add(into.id);
   if (current === from.id) current = into.id;
@@ -324,7 +344,7 @@ async function loadEps(s) {
   const mz = s.mz, list = await api(`/shows/${mz}/episodes`);
   if (shows.get(s.id) !== s || s.mz !== mz) return; // supprimée ou réassociée entre-temps
   if (!list) { s.missing = true; s.mz = null; s.stale = false; await save(s); return; }
-  s.eps = list.filter(e => e.season > 0 && e.number).map(e => [e.season, e.number, Date.parse(e.airstamp || e.airdate || '') || 0, e.name || '']).sort(cmp);
+  s.eps = list.filter(e => e.season > 0 && e.number).map(e => [e.season, e.number, Date.parse(e.airstamp || e.airdate || '') || 0, e.name || '', e.runtime || 0]).sort(cmp);
   s.stale = false;
   await save(s);
 }
@@ -333,7 +353,7 @@ async function pump() { // complète les séries en attente, les plus récentes 
   if (pumping) return; pumping = true; clearTimeout(again);
   let lost = false;
   while (!lost) {
-    const s = [...shows.values()].filter(x => !x.missing && (!x.eps || x.stale) && !(skip.get(x.id) > Date.now())).sort((a, b) => (b.last || 0) - (a.last || 0))[0];
+    const s = [...shows.values()].filter(x => !x.missing && (!x.eps || x.stale || noTime(x)) && !(skip.get(x.id) > Date.now())).sort((a, b) => (b.last || 0) - (a.last || 0))[0];
     if (!s) break;
     try {
       if (!s.mz || s.stale) {
@@ -446,7 +466,7 @@ $('#file').addEventListener('change', async e => {
       const t = new TextDecoder().decode(buf);
       if (t.trimStart()[0] === '{') {
         const j = JSON.parse(t); if (j.app !== 'mes-series' || !Array.isArray(j.shows)) throw Error('format');
-        list = j.shows.map(s => ({id: newId(), tvdb: s.tvdb, alt: Array.isArray(s.alt) ? s.alt.map(String) : [], mz: s.mz, name: String(s.name), seen: (s.seen || []).filter(k => /^\d+-\d+$/.test(k)), last: +s.last || 0, dropped: !!s.dropped, stale: !!s.mz}));
+        list = j.shows.map(s => ({id: newId(), tvdb: s.tvdb, alt: Array.isArray(s.alt) ? s.alt.map(String) : [], mz: s.mz, name: String(s.name), seen: (s.seen || []).filter(k => /^\d+-\d+$/.test(k)), last: +s.last || 0, dropped: !!s.dropped, paused: !!s.paused, stale: !!s.mz}));
       } else list = fromTVTime(t);
     }
     const ok = await merge(list); if (ok) start();
@@ -459,7 +479,7 @@ $('#file').addEventListener('change', async e => {
 });
 async function backup() {
   if (fatal || !shows.size) return toast('Aucune série à sauvegarder.');
-  const data = JSON.stringify({app: 'mes-series', date: new Date().toISOString(), shows: [...shows.values()].map(({tvdb, alt, mz, name, seen, last, dropped}) => ({tvdb, alt, mz, name, seen, last, dropped}))});
+  const data = JSON.stringify({app: 'mes-series', date: new Date().toISOString(), shows: [...shows.values()].map(({tvdb, alt, mz, name, seen, last, dropped, paused}) => ({tvdb, alt, mz, name, seen, last, dropped, paused}))});
   const d = new Date(), f = new File([data], `mes-series-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`, {type: 'application/json'});
   try {
     if (matchMedia('(pointer:coarse)').matches && navigator.canShare?.({files: [f]})) await navigator.share({files: [f]});

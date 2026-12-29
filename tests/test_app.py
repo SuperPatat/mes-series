@@ -18,12 +18,16 @@ URL = f'http://localhost:{srv.server_port}/'
 MOCK = """
 window.M = {delay: 0, fail: 0, bad: [], calls: [], shows: {}, updates: {}};
 const D = 864e5, iso = d => new Date(Date.now() + d * D).toISOString();
-const add = (id, name, eps, status = 'Running') => M.shows[id] = {show: {id, name, status, updated: 1, image: null}, eps: eps.map(([season, number, d]) => ({season, number, name: 'Ep <i>' + number, airstamp: d === null ? null : iso(d), airdate: ''}))};
+const add = (id, name, eps, status = 'Running') => M.shows[id] = {show: {id, name, status, updated: 1, image: null}, eps: eps.map(([season, number, d, runtime = null]) => ({season, number, runtime, name: 'Ep <i>' + number, airstamp: d === null ? null : iso(d), airdate: ''}))};
 add(1, 'Alpha', [[1,1,-90],[1,2,-80],[1,3,-70],[1,4,5]]);
 add(2, 'Beta', [[1,1,-60],[1,2,-50],[1,3,-40]]);
 add(3, 'Gamma', [[1,1,-900],[1,2,-890],[2,1,-30]]);
 add(4, 'Delta', [[1,1,null],[1,2,null]], 'Ended');
 add(5, 'Epsilon', [[1,1,-60],[1,2,-50]]);
+add(6, 'Courte', [[1,1,-60,24],[1,2,-50,32]]);
+add(7, 'Longue', [[1,1,-60,60],[1,2,-50,75]]);
+add(8, 'Retour', [[1,1,-400,50],[1,2,-390,50],[2,1,-3,50]]);
+add(9, 'Annonce', [[1,1,-90,45],[2,1,4,45]]);
 const real = window.fetch, st = window.setTimeout;
 window.setTimeout = (f, ms, ...a) => st(f, ms >= 500 && ms <= 6000 ? 1 : ms > 6000 && ms < 1e6 && ms !== 7000 ? 300 : ms, ...a);
 window.fetch = async (u, o) => {
@@ -132,6 +136,27 @@ with sync_playwright() as p:
     ok('sauvegarde puis restauration', h.evaluate('shows.size') == 2 and seen(h, 'Alpha') == [1])
     h.evaluate("M.shows[1].eps.push({season: 1, number: 5, name: 'N', airstamp: new Date(Date.now() + 6 * DAY).toISOString(), airdate: ''}); M.updates = {1: 9}; meta.checked = 0; update()"); h.wait_for_timeout(500)
     ok('nouvel épisode récupéré', h.evaluate("[...shows.values()].find(s => s.name === 'Alpha').eps.length") == 5)
+
+    DAY = 86400000
+    g = page(); load(g, bak(S(6, 'Courte', ['1-1'], now), S(7, 'Longue', ['1-1'], now - 9), S(1, 'Alpha', ['1-1'], now - 99)))
+    tap = lambda g, sel: (g.locator(sel).tap(), g.wait_for_timeout(100))
+    ok('durée affichée', '32 min' in g.inner_text('.hero') and '1 h 15' in g.inner_text('.row[data-show=Longue]'))
+    names = lambda g: g.evaluate("[...document.querySelectorAll('[data-show]')].map(e => e.dataset.show)")
+    tap(g, '[data-m="30"]'); ok('30 min : 32 min convient, durée inconnue signalée', names(g) == ['Courte'] and '1 série sans durée connue' in g.inner_text('#main'))
+    tap(g, '[data-m="0"]'); ok('tout', len(names(g)) == 3)
+    tap(g, '.hero .go'); tap(g, '[data-a=pause]'); tap(g, '[data-a=close]'); ok('mise en pause', sec(g, 'Courte') == 'pause' and names(g) == ['Longue', 'Alpha'])
+    g.reload(); g.wait_for_selector('[data-show]'); ok('pause conservée', sec(g, 'Courte') == 'pause')
+    g.evaluate("showDetail([...shows.values()].find(s => s.name === 'Courte'))"); tap(g, '[data-a=pause]'); ok('reprise', sec(g, 'Courte') == 'todo')
+    tap(g, '#toast [data-a=undo]'); ok('reprise annulée', sec(g, 'Courte') == 'pause')
+    tap(g, '.tick[data-k="1-2"]'); ok('cocher un épisode lève la pause', not g.evaluate("[...shows.values()].find(s => s.name === 'Courte').paused"))
+    g = page(); load(g, bak(S(6, 'Courte', ['1-1'], now - 500 * DAY, paused=True), S(7, 'Longue', ['1-1'], now, paused=True))); ok('pause restaurée depuis une sauvegarde', sec(g, 'Longue') == 'pause')
+
+    g = page(); load(g, bak(S(8, 'Retour', ['1-1', '1-2'], now - 380 * DAY), S(9, 'Annonce', ['1-1'], now - 80 * DAY), S(3, 'Gamma', ['1-1', '1-2'], now)))
+    new = lambda g, n: g.evaluate("n => state([...shows.values()].find(s => s.name === n)).fresh", n)
+    ok('nouvelle saison sortie, et annoncée', new(g, 'Retour') and new(g, 'Annonce') and g.locator('#main .new').count() == 2)
+    ok('saison suivante déjà sortie en regardant : pas nouvelle', new(g, 'Gamma') is False)
+    g.evaluate("(() => { for (const s of shows.values()) { s.eps = s.eps.map(e => e.slice(0, 4)); dirtyShows.add(s.id); } M.calls.length = 0; return flush(); })()"); g.evaluate('pump()'); g.wait_for_timeout(400)
+    ok('anciennes données : durées ajoutées à « À voir » seulement', g.evaluate("[...shows.values()].filter(s => s.eps[0].length === 5).map(s => s.name).sort().join()") == 'Gamma,Retour' and g.evaluate('M.calls.length') == 2)
 
     g = page('allow'); load(g, bak(S(1, 'Alpha', ['1-1']))); g.wait_for_function('navigator.serviceWorker.controller'); g.reload(); g.wait_for_selector('[data-show]'); g.wait_for_timeout(500)
     g.context.set_offline(True); g.reload(); g.wait_for_selector('[data-show]'); ok('hors connexion', True); g.context.set_offline(False)
