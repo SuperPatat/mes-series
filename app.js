@@ -329,7 +329,7 @@ async function api(path, urgent) {
     await sleep(r.status === 429 ? 5000 : 2000 * (n + 1));
   }
 }
-function fill(s, r) { s.mz = r.id; s.img = r.image?.medium?.replace(/^http:/, 'https:') || ''; s.status = r.status; s.upd = r.updated; s.name ||= r.name; }
+function fill(s, r) { s.mz = +r.id; s.img = r.image?.medium?.replace(/^http:/, 'https:') || ''; s.status = r.status; s.upd = r.updated; s.name ||= r.name; }
 const ids = s => [s.tvdb, ...(s.alt || [])].filter(Boolean);
 function absorb(into, from) { // deux fiches pour la même série : on réunit tout dans la première
   into.seen = [...new Set([...into.seen, ...from.seen])];
@@ -347,7 +347,7 @@ async function loadEps(s) {
   // Une série qui marche déjà ne doit pas être perdue parce qu'on cherchait seulement ses durées.
   if (!list && s.eps && !s.stale) { s.eps = s.eps.map(e => e.length < 5 ? [...e, 0] : e); await save(s); return; }
   if (!list) { s.missing = true; s.mz = null; s.stale = false; await save(s); return; }
-  s.eps = list.filter(e => e.season > 0 && e.number).map(e => [e.season, e.number, Date.parse(e.airstamp || e.airdate || '') || 0, e.name || '', e.runtime || 0]).sort(cmp);
+  s.eps = list.filter(e => +e.season > 0 && +e.number > 0).map(e => [+e.season, +e.number, Date.parse(e.airstamp || e.airdate || '') || 0, e.name || '', +e.runtime || 0]).sort(cmp);
   s.stale = false;
   await save(s);
 }
@@ -471,7 +471,7 @@ $('#file').addEventListener('change', async e => {
       const t = new TextDecoder().decode(buf);
       if (t.trimStart()[0] === '{') {
         const j = JSON.parse(t); if (j.app !== 'mes-series' || !Array.isArray(j.shows)) throw Error('format');
-        list = j.shows.map(s => ({id: newId(), tvdb: s.tvdb, alt: Array.isArray(s.alt) ? s.alt.map(String) : [], mz: s.mz, name: String(s.name), seen: (s.seen || []).filter(k => /^\d+-\d+$/.test(k)), last: +s.last || 0, dropped: !!s.dropped, paused: s.paused, resumed: +s.resumed || 0, stale: !!s.mz}));
+        list = j.shows.map(s => ({id: newId(), tvdb: s.tvdb, alt: Array.isArray(s.alt) ? s.alt.map(String) : [], mz: +s.mz || undefined, name: String(s.name), seen: (s.seen || []).filter(k => /^\d+-\d+$/.test(k)), last: +s.last || 0, dropped: !!s.dropped, paused: s.paused === undefined ? undefined : !!s.paused, resumed: +s.resumed || 0, stale: !!+s.mz}));
       } else list = fromTVTime(t);
     }
     const ok = await merge(list); if (ok) start();

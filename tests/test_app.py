@@ -59,8 +59,8 @@ def ok(name, cond):
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path='/usr/bin/google-chrome')
     errors = []
-    def page(sw='block', **k):
-        c = b.new_context(viewport={'width': 390, 'height': 844}, has_touch=True, is_mobile=True, locale='fr-FR', timezone_id='Europe/Paris', service_workers=sw, **k)
+    def page(sw='block', csp=False, **k): # la CSP interdit eval, dont Playwright a besoin : coupée sauf pour les tests de sécurité
+        c = b.new_context(viewport={'width': 390, 'height': 844}, has_touch=True, is_mobile=True, locale='fr-FR', timezone_id='Europe/Paris', service_workers=sw, bypass_csp=not csp, **k)
         c.add_init_script(MOCK); g = c.new_page(); g.on('pageerror', lambda e: errors.append(str(e)))
         g.goto(URL); g.wait_for_selector('.empty'); return g
     def load(g, f, wait=True):
@@ -181,6 +181,24 @@ with sync_playwright() as p:
     g = page(); load(g, bak(S(6, 'Courte', ['1-1']))); g.set_input_files('#file', bak(S(6, 'Courte', ['1-1'], paused=True))); g.wait_for_timeout(500)
     ok('sauvegarde importée par-dessus : pause reprise', sec(g, 'Courte') == 'pause')
     g.set_input_files('#file', bak(S(6, 'Courte', ['1-1']))); g.wait_for_timeout(500); ok('ancienne sauvegarde : pause gardée', sec(g, 'Courte') == 'pause')
+
+    X = '"><img src=x onerror="window.PWN=1"><b x="'
+    trap = "x => { const m = M.shows[1]; m.show.name = m.show.status = x; m.show.image = {medium: x}; m.eps.forEach((e, i) => { e.name = x; if (i) e.number = x; }); }"
+    g = page(); g.evaluate(trap, X)
+    g.set_input_files('#file', bak({**S(1, X, ['1-1', X]), 'mz': X, 'alt': [X], 'last': X, 'paused': X}, S(1, 'Alpha', []))); g.wait_for_timeout(600)
+    g.evaluate("[...shows.values()].forEach(s => { render(); showDetail(s); })"); g.wait_for_timeout(300); ok('données piégées : aucun script exécuté', g.evaluate("window.PWN !== 1"))
+
+    g = page('allow', csp=True); blocked = []; g.on('console', lambda m: 'Content Security Policy' in m.text and blocked.append(m.text[:200]))
+    g.evaluate("() => { M.shows[1].show.image = {medium: 'https://static.tvmaze.com/uploads/images/medium_portrait/1/1.jpg'}; }")
+    g.route('https://static.tvmaze.com/**', lambda r: r.fulfill(content_type='image/png', body=(ROOT / 'icone-180.png').read_bytes()))
+    g.set_input_files('#file', bak(S(1, 'Alpha', ['1-1']))); g.locator('.hero').wait_for(); g.wait_for_timeout(500)
+    ok('sécurité active : affiche chargée', g.evaluate("() => document.querySelector('.hero img')?.naturalWidth") == 180)
+    g.evaluate("() => { matchMedia = () => ({matches: false}); }"); g.locator('[data-a=settings]').tap()
+    with g.expect_download() as d: g.locator('#dlg [data-a=backup]').tap()
+    ok('sécurité active : sauvegarde possible', json.load(open(d.value.path()))['shows'][0]['name'] == 'Alpha')
+    ok('sécurité active : rien d’utile bloqué ' + str(blocked or ''), not blocked)
+    ok('script injecté bloqué', g.evaluate("""() => { const d = document.createElement('div'); d.innerHTML = '<img src=x onerror="window.PWN=1">'; document.body.append(d); return new Promise(r => setTimeout(r, 300)).then(() => window.PWN !== 1); }"""))
+    ok('envoi vers un autre site bloqué', g.evaluate("() => fetch('http://127.0.0.1:' + location.port + '/README.md', {mode: 'no-cors'}).then(() => false, () => true)"))
 
     g = page('allow'); load(g, bak(S(1, 'Alpha', ['1-1']))); g.wait_for_function('navigator.serviceWorker.controller'); g.reload(); g.wait_for_selector('[data-show]'); g.wait_for_timeout(500)
     g.context.set_offline(True); g.reload(); g.wait_for_selector('[data-show]'); ok('hors connexion', True); g.context.set_offline(False)
