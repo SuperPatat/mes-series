@@ -158,6 +158,30 @@ with sync_playwright() as p:
     g.evaluate("(() => { for (const s of shows.values()) { s.eps = s.eps.map(e => e.slice(0, 4)); dirtyShows.add(s.id); } M.calls.length = 0; return flush(); })()"); g.evaluate('pump()'); g.wait_for_timeout(400)
     ok('anciennes données : durées ajoutées à « À voir » seulement', g.evaluate("[...shows.values()].filter(s => s.eps[0].length === 5).map(s => s.name).sort().join()") == 'Gamma,Retour' and g.evaluate('M.calls.length') == 2)
 
+    old = "(n => { for (const s of shows.values()) { s.eps = s.eps.map(e => e.slice(0, 4)); dirtyShows.add(s.id); } M.calls.length = 0; return flush(); })()"
+    g = page(); load(g, bak(S(1, 'Alpha', ['1-1']))); g.evaluate(old); g.evaluate("delete M.shows[1]; pump()"); g.wait_for_timeout(300)
+    ok('durées introuvables (404) : la série reste en place', sec(g, 'Alpha') == 'todo' and g.evaluate("M.calls.length") == 1)
+    g = page(); load(g, bak(S(6, 'Courte', ['1-1']))); g.evaluate(old); g.evaluate("M.fail = 1; pump()"); g.wait_for_timeout(1200)
+    ok('durées : reprise après une coupure', '32 min' in g.inner_text('.hero'))
+
+    g = page(); load(g, bak(S(8, 'Retour', ['1-1', '1-2'], 0))); ok('dernier visionnage inconnu : pas de fausse nouvelle saison', new(g, 'Retour') is False)
+    g = page(); load(g, bak(S(8, 'Retour', ['1-1', '1-2'], now - 380 * DAY), S(3, 'Gamma', [], 0)))
+    for n in ('Retour', 'Gamma'):
+        g.evaluate("n => showDetail([...shows.values()].find(s => s.name === n))", n); tap(g, '[data-a=pause]'); tap(g, '[data-a=pause]'); tap(g, '[data-a=close]')
+    ok('pause puis reprise : étiquette gardée', new(g, 'Retour') and sec(g, 'Retour') == 'todo'); ok('pause puis reprise : toujours pas commencée', sec(g, 'Gamma') == 'fresh')
+    g = page(); load(g, bak(S(3, 'Gamma', ['1-1'], now - 800 * DAY))); g.evaluate(old); ok('pause automatique', sec(g, 'Gamma') == 'pause')
+    g.evaluate("showDetail([...shows.values()][0])"); tap(g, '[data-a=pause]'); g.wait_for_timeout(300)
+    ok('reprise d’une pause automatique, durées récupérées', sec(g, 'Gamma') == 'todo' and g.evaluate("[...shows.values()][0].eps[0].length") == 5)
+
+    g = page(); load(g, bak(S(6, 'Courte', ['1-1']), S(7, 'Longue', ['1-1'], now - 9))); tap(g, '[data-m="30"]')
+    ok('filtre : le bouton garde le focus', g.evaluate("document.activeElement.dataset.m") == '30')
+    tap(g, '[data-a=seen]'); ok('filtre sans résultat', 'ne tient dans ce temps' in g.inner_text('#main'))
+    tap(g, '[data-m="0"]'); g.wait_for_timeout(700); tap(g, '[data-a=seen]'); tap(g, '[data-m="30"]') if g.locator('[data-m="30"]').count() else None
+    ok('plus rien à voir : message juste', 'tu es à jour' in g.inner_text('#main'))
+    g = page(); load(g, bak(S(6, 'Courte', ['1-1']))); g.set_input_files('#file', bak(S(6, 'Courte', ['1-1'], paused=True))); g.wait_for_timeout(500)
+    ok('sauvegarde importée par-dessus : pause reprise', sec(g, 'Courte') == 'pause')
+    g.set_input_files('#file', bak(S(6, 'Courte', ['1-1']))); g.wait_for_timeout(500); ok('ancienne sauvegarde : pause gardée', sec(g, 'Courte') == 'pause')
+
     g = page('allow'); load(g, bak(S(1, 'Alpha', ['1-1']))); g.wait_for_function('navigator.serviceWorker.controller'); g.reload(); g.wait_for_selector('[data-show]'); g.wait_for_timeout(500)
     g.context.set_offline(True); g.reload(); g.wait_for_selector('[data-show]'); ok('hors connexion', True); g.context.set_offline(False)
     slow[0] = True; t = time.time(); g.reload(wait_until='commit'); g.wait_for_selector('[data-show]', timeout=11000); ok(f'réseau très lent : copie locale en {time.time() - t:.1f} s', time.time() - t < 9); slow[0] = False
