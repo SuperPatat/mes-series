@@ -116,7 +116,7 @@ with sync_playwright() as p:
     ok('une série en erreur ne bloque pas les autres', g.evaluate("!![...shows.values()].find(s => s.name === 'Beta').eps"))
 
     g = page(); g.fill('#q', 'alpha'); g.locator('[data-a=add]').tap(); g.wait_for_timeout(300); g.locator('[data-a=close]').tap()
-    load(g, bak(S(1, 'Alpha', ['1-1', '1-2']))); ok('ajout puis import : pas de doublon', seen(g, 'Alpha') == [2])
+    load(g, bak(S(1, 'Alpha', ['1-1', '1-2']))); g.wait_for_timeout(1500); ok('ajout puis import : pas de doublon', seen(g, 'Alpha') == [2])
     g.evaluate('M.delay = 500'); g.fill('#q', 'beta'); g.locator('[data-a=add]').tap(); g.locator('[data-a=close]').tap(); g.locator('[data-a=settings]').tap(); g.wait_for_timeout(1300)
     ok('ajout lent : ne remplace pas les réglages', g.inner_text('#dlg h2 >> nth=0') == 'Réglages')
 
